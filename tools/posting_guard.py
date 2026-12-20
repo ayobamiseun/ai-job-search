@@ -10,7 +10,8 @@ evaluates anything:
   * hidden HTML (display:none, visibility:hidden, opacity:0, font-size:0,
     color:transparent, clip/clip-path, off-screen positioning, a zero-height
     or zero-width box with overflow:hidden, the `hidden` attribute,
-    aria-hidden, a <dialog> without `open`; the style value is read the way a
+    aria-hidden, a <dialog> without `open`, what a <details> without `open`
+    holds beside its summary; the style value is read the way a
     browser reads it, with entities decoded and CSS comments removed) -
     removed from the text; its content is scanned,
     and reported as excerpts under `hidden_blocks`. Comments and
@@ -194,9 +195,9 @@ ATTR = re.compile(r"([^\s=/\"'>]+)(?:\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>\"']
 VOID = {"br", "img", "input", "meta", "link", "hr", "wbr", "source", "area", "base", "col", "embed", "param", "track"}
 BLOCK = {"p", "div", "li", "ul", "ol", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "br", "section", "article",
          "header", "footer", "table", "thead", "tbody", "blockquote", "pre", "dd", "dt", "dl", "nav", "main",
-         "aside", "figure", "form", "fieldset", "legend", "address", "hr", "td", "th", "option", "dialog"}
+         "aside", "figure", "form", "fieldset", "legend", "address", "hr", "td", "th", "option", "dialog", "details", "summary"}
 IMPLIED_END = {"p", "li", "dd", "dt", "tr", "td", "th", "option"}  # an open one is closed by a sibling
-CLOSES_P = BLOCK - {"br"}  # an open <p> is closed by any block-level opener
+CLOSES_P = BLOCK - {"br", "summary"}  # an open <p> is closed by any block-level opener
 HTML_HINT = re.compile(r"<\s*(html|body|div|p)\b", re.I)
 
 URL = re.compile(r"https?://[^\s<>\"')\]]+")
@@ -467,6 +468,10 @@ def _style(attrs: dict) -> str:
 # is markup on many real career sites and its text is never on screen until
 # a script opens it, so it reads like a display:none block.
 CLOSED_UNLESS_OPEN = {"dialog"}
+# A <details> without `open` shows only its first <summary> child; the rest of
+# its content is not rendered until the reader opens it. The element itself is
+# not hidden, so this is tracked per child in the walker, not in _is_hidden.
+SUMMARY_ONLY_UNLESS_OPEN = {"details"}
 
 
 def _is_hidden(raw_attrs: str, name: str = "") -> bool:
@@ -510,10 +515,30 @@ def clean_html(markup: str):
     stack = []  # open element names, innermost last
     nav_at = set()  # stack indices of open navigation elements
     hidden_at = None  # stack index of the element that started the hidden run
+    closed_details = set()  # stack indices of <details> elements without `open`
+    summarised = set()  # those of them whose one visible <summary> has been seen
     pos = 0
 
     def emit(text):
+        if hidden_at is None and len(stack) - 1 in closed_details:
+            # Text directly under a closed <details>, outside its <summary>.
+            if text.strip():
+                hidden_buf.append(text)
+                flush_hidden()
+            return
         (visible if hidden_at is None else hidden_buf).append(text)
+
+    def under_closed_details(name):
+        """True when this opener is a child of a closed <details> that is not its visible summary."""
+        parent = len(stack) - 1
+        if stack and ((name in IMPLIED_END and stack[-1] == name) or (name in CLOSES_P and stack[-1] == "p")):
+            parent -= 1  # the sibling or open <p> it closes is popped first
+        if parent not in closed_details:
+            return False
+        if name == "summary" and parent not in summarised:
+            summarised.add(parent)
+            return False
+        return True
 
     def flush_hidden():
         nonlocal hidden_at
@@ -529,9 +554,11 @@ def clean_html(markup: str):
             hidden_parts.append(block)
 
     def pop_to(index):
-        nonlocal nav_at
+        nonlocal nav_at, closed_details, summarised
         del stack[index:]
         nav_at = {i for i in nav_at if i < index}
+        closed_details = {i for i in closed_details if i < index}
+        summarised = {i for i in summarised if i < index}
         if hidden_at is not None and hidden_at >= len(stack):
             flush_hidden()
 
@@ -553,7 +580,8 @@ def clean_html(markup: str):
                 pop_to(index)
             continue  # a closer with no matching opener is ignored
         is_nav = bool(nav_at) or name == "nav" or _attrs(raw_attrs).get("role", "").strip().lower() == "navigation"
-        is_hidden = (hidden_at is not None) or _is_hidden(raw_attrs, name)
+        starts_hidden = _is_hidden(raw_attrs, name) or (hidden_at is None and under_closed_details(name))
+        is_hidden = (hidden_at is not None) or starts_hidden
         if is_hidden and not is_nav:
             for u in URL.findall(html.unescape(raw_attrs)):
                 hidden_parts.append(u)
@@ -567,8 +595,10 @@ def clean_html(markup: str):
         idx = len(stack) - 1
         if is_nav:
             nav_at.add(idx)
-        if hidden_at is None and _is_hidden(raw_attrs, name):
+        if hidden_at is None and starts_hidden:
             hidden_at = idx
+        elif hidden_at is None and name in SUMMARY_ONLY_UNLESS_OPEN and "open" not in _attrs(raw_attrs):
+            closed_details.add(idx)
     emit(markup[pos:])
     if hidden_at is not None:
         flush_hidden()
