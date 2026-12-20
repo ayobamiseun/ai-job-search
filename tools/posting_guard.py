@@ -10,7 +10,8 @@ evaluates anything:
   * hidden HTML (display:none, visibility:hidden, opacity:0, font-size:0,
     color:transparent, clip/clip-path, off-screen positioning, a zero-height
     or zero-width box with overflow:hidden, the `hidden` attribute,
-    aria-hidden, a <dialog> without `open`; the style value is read the way a
+    aria-hidden, a <dialog> without `open`, a class the page's own <style>
+    block hides; the style value is read the way a
     browser reads it, with entities decoded and CSS comments removed) -
     removed from the text; its content is scanned,
     and reported as excerpts under `hidden_blocks`. Comments and
@@ -469,8 +470,80 @@ def _style(attrs: dict) -> str:
 CLOSED_UNLESS_OPEN = {"dialog"}
 
 
-def _is_hidden(raw_attrs: str, name: str = "") -> bool:
+STYLE_BLOCK = re.compile(r"<style\b[^>]*>(.*?)(?:</style\s*>|\Z)", re.I | re.S)
+CSS_CLASS = r"-?[_a-zA-Z](?:[\w-]|\\.)*"
+CLASS_IN_SELECTOR = re.compile(r"\.(" + CSS_CLASS + ")")
+BARE_CLASS = re.compile(r"\.(" + CSS_CLASS + r")\Z")
+SHOWN = re.compile(r"(?:^|;)\s*(?:display\s*:\s*(?!none\b)[a-z]|visibility\s*:\s*visible\b)", re.I)
+
+
+def _css_rules(css: str):
+    """(selector, declarations, nested) for each style rule; nested is True inside an at-rule block."""
+    css = CSS_COMMENT.sub("", css)
+    at_depths = []  # brace depths at which an at-rule block (@media, @supports) opened
+    depth = 0
+    selector = None
+    start = 0
+    for i, ch in enumerate(css):
+        if ch == "{":
+            head = css[start:i].strip()
+            if head.startswith("@"):
+                at_depths.append(depth)
+                selector = None
+            else:
+                selector = head
+            depth += 1
+            start = i + 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+            if selector is not None:
+                yield selector, css[start:i], bool(at_depths)
+                selector = None
+            elif at_depths and at_depths[-1] == depth:
+                at_depths.pop()
+            start = i + 1
+
+
+def _hides(declarations: str) -> bool:
+    return bool(
+        HIDDEN_STYLE.search(declarations)
+        or (COLLAPSED_BOX.search(declarations) and CLIPPED.search(declarations))
+    )
+
+
+def style_block_classes(markup: str):
+    """Classes the page's own <style> blocks hide, and classes they show.
+
+    hidden: a class a rule hides on its own (`.x { display: none }`, alone or
+    in a selector list, outside any at-rule), by the same tests as an inline
+    style. shown: any class named in a rule, at-rule blocks included, that sets
+    `display` to something else or `visibility: visible`. A responsive page
+    hides a menu with one class and shows it again with another or under
+    @media, so an element counts as hidden only when it carries a hidden class
+    and no shown one. Compound, descendant and attribute selectors, ids and
+    linked stylesheets are not read: this is not a CSS engine, and it leans
+    toward leaving text in.
+    """
+    hidden, shown = set(), set()
+    for block in STYLE_BLOCK.finditer(markup):
+        for selector, declarations, nested in _css_rules(html.unescape(block.group(1))):
+            if SHOWN.search(declarations):
+                shown.update(c.replace("\\", "") for c in CLASS_IN_SELECTOR.findall(selector))
+            if nested or not _hides(declarations):
+                continue
+            for part in selector.split(","):
+                bare = BARE_CLASS.match(part.strip())
+                if bare:
+                    hidden.add(bare.group(1).replace("\\", ""))
+    return hidden, shown
+
+
+def _is_hidden(raw_attrs: str, name: str = "", css=None) -> bool:
     attrs = _attrs(raw_attrs)
+    if css and css[0]:
+        classes = set(html.unescape(attrs.get("class", "")).split())
+        if classes & css[0] and not classes & css[1]:
+            return True
     if name in CLOSED_UNLESS_OPEN and "open" not in attrs:
         return True
     if "hidden" in attrs or html.unescape(attrs.get("aria-hidden", "")).strip().lower() == "true":
@@ -503,6 +576,7 @@ def clean_html(markup: str):
 
     markup = PRESTRIP.sub(" ", markup)
     markup = COMMENT.sub(collect, markup)
+    css = style_block_classes(markup)
     markup = DROP_BLOCKS.sub(collect, markup)
 
     visible = []
@@ -553,7 +627,7 @@ def clean_html(markup: str):
                 pop_to(index)
             continue  # a closer with no matching opener is ignored
         is_nav = bool(nav_at) or name == "nav" or _attrs(raw_attrs).get("role", "").strip().lower() == "navigation"
-        is_hidden = (hidden_at is not None) or _is_hidden(raw_attrs, name)
+        is_hidden = (hidden_at is not None) or _is_hidden(raw_attrs, name, css)
         if is_hidden and not is_nav:
             for u in URL.findall(html.unescape(raw_attrs)):
                 hidden_parts.append(u)
@@ -567,7 +641,7 @@ def clean_html(markup: str):
         idx = len(stack) - 1
         if is_nav:
             nav_at.add(idx)
-        if hidden_at is None and _is_hidden(raw_attrs, name):
+        if hidden_at is None and _is_hidden(raw_attrs, name, css):
             hidden_at = idx
     emit(markup[pos:])
     if hidden_at is not None:
