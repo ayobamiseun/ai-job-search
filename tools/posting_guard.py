@@ -1044,23 +1044,48 @@ def verdict(findings: dict) -> str:
 # has only its title in the markup: the cleaned text was 28 to 60 characters
 # on 8 of 8 such pages, under a `clean` verdict. The same pages carry the whole
 # posting as schema.org JobPosting data, the copy search engines read. When
-# the page's own text is shorter than APP_SHELL_MAX, that description is read
-# as the posting, through the same cleaning as any markup, and the verdict
-# says where the text came from. 3,738 real descriptions measured for #881
-# were all over 1,900 characters, so a real page is never under the limit.
+# the page's own text is shorter than APP_SHELL_MAX and the data has a title
+# and a description that cleans to more text than the page shows, the data is
+# read as the posting, through the same cleaning as any markup, and the verdict
+# says where the text came from. The page itself is still cleaned and scanned
+# whole, data block included, so a field that is not copied out is not a way
+# past the scan. 3,738 real descriptions measured for #881 were all over 1,900
+# characters, so a real page is never under the limit.
 APP_SHELL_MAX = 200
 LD_JSON_TYPE = "application/ld+json"
 LD_JSON_MAX = 2_000_000
 JOBPOSTING_NOTE = "text read from the page's JobPosting data"
+# str.lower() turns "İ" into two characters, which would shift every position
+# after it; only the ASCII letters of the tag and type names need folding.
+ASCII_LOWER = {c: c + 32 for c in range(ord("A"), ord("Z") + 1)}
+LONE_SURROGATE = re.compile(r"[\ud800-\udfff]")
 
 
 def _words(value) -> str:
-    return " ".join(value.split()) if isinstance(value, str) else ""
+    """A JSON value as one line of text; "" for anything that is not text or a number."""
+    if isinstance(value, bool):
+        return ""
+    if isinstance(value, (int, float)):
+        value = str(int(value)) if isinstance(value, float) and value.is_integer() else str(value)
+    if not isinstance(value, str):
+        return ""
+    # JSON may carry half of a surrogate pair ("\ud83d"), which cannot be printed.
+    return " ".join(LONE_SURROGATE.sub("\ufffd", value).split())
+
+
+def _each(value) -> list:
+    return value if isinstance(value, list) else [value]
+
+
+def _named(value) -> str:
+    """Names of one or several schema.org things, or the plain strings given instead."""
+    names = [_words(v.get("name")) if isinstance(v, dict) else _words(v) for v in _each(value)]
+    return ", ".join(name for name in names if name)
 
 
 def _job_place(location) -> str:
     places = []
-    for place in location if isinstance(location, list) else [location]:
+    for place in _each(location):
         address = place.get("address") if isinstance(place, dict) else None
         if isinstance(address, dict):
             parts = [_words(address.get(k)) for k in ("addressLocality", "addressRegion", "addressCountry")]
@@ -1070,13 +1095,39 @@ def _job_place(location) -> str:
     return "; ".join(place for place in places if place)
 
 
+def _job_remote(item: dict) -> str:
+    kinds = [_words(kind).upper() for kind in _each(item.get("jobLocationType"))]
+    if "TELECOMMUTE" not in kinds:
+        return ""
+    where = _named(item.get("applicantLocationRequirements"))
+    return f"Remote ({where})" if where else "Remote"
+
+
+def _job_salary(salary) -> str:
+    """`Salary: USD 120000 to 150000 per year` from a schema.org baseSalary, or ""."""
+    currency, value = "", salary
+    if isinstance(salary, dict):
+        currency, value = _words(salary.get("currency")), salary.get("value")
+    unit = ""
+    if isinstance(value, dict):
+        low, high = _words(value.get("minValue")), _words(value.get("maxValue"))
+        amount = f"{low} to {high}" if low and high and low != high else low or high or _words(value.get("value"))
+        unit = _words(value.get("unitText")).lower()
+    else:
+        amount = _words(value)
+    if not amount:
+        return ""
+    parts = ["Salary:", currency, amount, f"per {unit}" if unit else ""]
+    return " ".join(part for part in parts if part)
+
+
 def _ld_json_blocks(markup: str):
-    """(start, end, content) of each <script type="application/ld+json"> block.
+    """The content of each <script type="application/ld+json"> block.
 
     Found from the type string outwards with plain searches, so a page of
     unclosed `<script ` openers costs one pass, not one pass per opener.
     """
-    lower = markup.lower()
+    lower = markup.translate(ASCII_LOWER)
     pos = 0
     while True:
         at = lower.find(LD_JSON_TYPE, pos)
@@ -1089,48 +1140,58 @@ def _ld_json_blocks(markup: str):
             continue  # the type string is not inside a script start tag
         end = lower.find("</script", close)
         end = len(markup) if end < 0 else end
-        yield start, end, markup[close + 1:end]
+        yield markup[close + 1:end]
         pos = max(pos, end)
 
 
-def jobposting_markup(markup: str):
-    """(markup, start, end) for the first schema.org JobPosting in the page's JSON-LD, or None.
-
-    Title, employer, place and employment type become lines of their own,
-    escaped; the description is the employer's markup and is returned as it
-    is, for clean_html to treat like any page. start and end locate the
-    script block it came from.
-    """
-    for start, end, content in _ld_json_blocks(markup):
+def _jobpostings(markup: str):
+    """Each schema.org JobPosting object in the page's JSON-LD."""
+    for content in _ld_json_blocks(markup):
         if len(content) > LD_JSON_MAX:
             continue
         try:
             data = json.loads(content)
         except (ValueError, RecursionError):
             continue
-        items = data if isinstance(data, list) else [data]
+        items = _each(data)
         if isinstance(data, dict) and isinstance(data.get("@graph"), list):
             items = items + data["@graph"]
         for item in items:
-            if not isinstance(item, dict):
-                continue
-            kind = item.get("@type")
-            if "JobPosting" not in (kind if isinstance(kind, list) else [kind]):
-                continue
-            description = item.get("description")
-            if not isinstance(description, str) or not description.strip():
-                continue
-            if "<" not in description and "&lt;" in description:
-                description = html.unescape(description)  # markup stored entity-escaped
-            employer = item.get("hiringOrganization")
-            head = [
-                _words(item.get("title")),
-                _words(employer.get("name") if isinstance(employer, dict) else employer),
-                _job_place(item.get("jobLocation")),
-                _words(item.get("employmentType")),
-            ]
-            lines = "".join(f"<p>{html.escape(line)}</p>" for line in head if line)
-            return f"{lines}<div>{description}</div>", start, end
+            if isinstance(item, dict) and "JobPosting" in _each(item.get("@type")):
+                yield item
+
+
+def jobposting_markup(markup: str, longer_than: int = 0):
+    """Markup for the first usable schema.org JobPosting in the page's JSON-LD, or None.
+
+    Usable means it has a title and a description that cleans to more than
+    longer_than characters: the head lines alone never make a posting, so a
+    description of `<p>&nbsp;</p>` leaves the page as empty as it was. Title,
+    employer, place, remote, employment type, salary and closing date become
+    lines of their own, escaped; the description is the employer's markup and
+    is returned as it is, for clean_html to treat like any page.
+    """
+    for item in _jobpostings(markup):
+        title, description = _words(item.get("title")), item.get("description")
+        if not title or not isinstance(description, str):
+            continue
+        description = LONE_SURROGATE.sub("\ufffd", description)
+        if "<" not in description and "&lt;" in description:
+            description = _unescape(description)  # markup stored entity-escaped
+        if len(clean_html(description)[0]) <= longer_than:
+            continue
+        closes = _words(item.get("validThrough"))
+        head = [
+            title,
+            _named(item.get("hiringOrganization")),
+            _job_place(item.get("jobLocation")),
+            _job_remote(item),
+            ", ".join(kind for kind in map(_words, _each(item.get("employmentType"))) if kind),
+            _job_salary(item.get("baseSalary")),
+            f"Closing date: {closes}" if closes else "",
+        ]
+        lines = "".join(f"<p>{html.escape(line)}</p>" for line in head if line)
+        return f"{lines}<div>{description}</div>"
     return None
 
 
@@ -1142,13 +1203,13 @@ def guard(raw: str, mode: str):
     if mode == "html":
         text, hf = clean_html(raw)
         if len(text) < APP_SHELL_MAX:
-            found = jobposting_markup(raw)
-            data_text, data_hf = clean_html(found[0]) if found else ("", None)
-            if len(data_text) > len(text):
+            found = jobposting_markup(raw, len(text))
+            if found:
                 from_data = True
-                # The block is now read as the posting; scanning its JSON text as
-                # hidden content too would report each of its findings twice.
-                text, hf = clean_html(raw[:found[1]] + raw[found[2]:])
+                # The page keeps its own result, data block and all: every field
+                # of the block stays under the scan, at the cost of counting a
+                # line of the description twice.
+                data_text, data_hf = clean_html(found)
                 text = "\n\n".join(part for part in (text, data_text) if part)
                 hf = {
                     "hidden_text": "\n".join([hf["hidden_text"], data_hf["hidden_text"]]),
